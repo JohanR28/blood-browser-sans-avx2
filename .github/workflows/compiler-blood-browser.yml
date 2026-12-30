@@ -1,0 +1,94 @@
+name: Compiler Blood Browser sans AVX2
+
+# Uniquement a la main : aucun lancement automatique, donc aucun gaspillage.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version de Blood Browser a compiler
+        default: v0.1.13
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compilation
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Recuperer le code officiel
+        uses: actions/checkout@v7
+        with:
+          repository: context-dot-dev/blood-browser
+          ref: ${{ inputs.version }}
+          persist-credentials: false
+
+      - name: Ajouter de la memoire de secours
+        run: packaging/ci/provision-compiler-memory.sh
+
+      - name: Installer les outils
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld fonts-liberation binutils qemu-user
+
+      - name: Installer le compilateur Blood exige par le projet
+        run: ./install.sh toolchain
+
+      # La bibliotheque livree avec Blood est compilee pour AVX2 : on en fabrique une sans.
+      - name: Fabriquer la bibliotheque sans AVX2
+        env:
+          BLOOD_CPU: generic
+          BLOOD_TOOLCHAIN: local
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
+          git clone -q --depth 1 --branch "v$version" https://github.com/anomalyco/blood.git "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          blood build --std-store "$RUNNER_TEMP/bibliotheque"
+          test -s "$RUNNER_TEMP/bibliotheque/sysroot.k2"
+
+      - name: Compiler pour un processeur sans AVX2
+        env:
+          BLOOD_CPU: generic
+        run: |
+          export BLOOD_STD_STORE="$RUNNER_TEMP/bibliotheque"
+          ./install.sh build --prefix "$RUNNER_TEMP/sortie"
+
+      - name: Compter les instructions AVX2 et BMI2 (informatif)
+        run: |
+          programme="$RUNNER_TEMP/sortie/bin/blood-browser"
+          objdump -d --no-show-raw-insn "$programme" | awk '
+            $2 ~ /^(vpbroadcast|vperm[qd]|vpermpd|vinserti128|vextracti128|mulx|pdep|pext|shlx|shrx|sarx|rorx|bzhi|vfn?m(add|sub))/ { n++ }
+            END { print "Instructions trop recentes trouvees : " n + 0 }' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Essayer sur un processeur Sandy Bridge simule
+        run: |
+          programme="$RUNNER_TEMP/sortie/bin/blood-browser"
+          qemu-x86_64 -cpu SandyBridge "$programme" version
+
+      - name: Essayer une page (informatif)
+        continue-on-error: true
+        env:
+          BLOOD_JS_JIT: "0"
+        run: |
+          programme="$RUNNER_TEMP/sortie/bin/blood-browser"
+          timeout 120 qemu-x86_64 -cpu SandyBridge "$programme" text "data:text/html,<p>bonjour</p>"
+
+      - name: Preparer le telechargement
+        run: |
+          cd "$RUNNER_TEMP/sortie/bin"
+          sha256sum blood-browser > SHA256SUMS
+
+      - name: Mettre le programme a disposition
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-browser-sans-avx2
+          path: |
+            ${{ runner.temp }}/sortie/bin/blood-browser
+            ${{ runner.temp }}/sortie/bin/SHA256SUMS
+          retention-days: 3
+          if-no-files-found: error
